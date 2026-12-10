@@ -258,31 +258,54 @@ export async function play(url, target, options = {}) {
     // yt-dlp can fail after the voice connection is up (blocked/reset connection to YouTube's
     // video servers, age-restricted video…). Without this the bot sits in the channel in silence.
     let received = 0;
-    proc.stdout.on('data', (chunk) => { received += chunk.length; });
+    let head = Buffer.alloc(0); // first bytes, logged if they turn out not to be audio
+    proc.stdout.on('data', (chunk) => {
+      if (head.length < 64) head = Buffer.concat([head, chunk]).subarray(0, 64);
+      received += chunk.length;
+    });
+
+    // A failed start can be reported twice (yt-dlp exits AND the demuxer errors); handle it once.
+    let handled = false;
+    const retryOnce = (why) => {
+      log.warn(`${why} for ${url}, retrying once with a fresh link`);
+      play(url, { guildId: channel.guild.id, channelId: channel.id }, { ...options, isRetry: true })
+        .catch((e) => log.error('Retry failed:', e.message));
+    };
+    const giveUp = (detail, hint) => {
+      lastError = { title: nowPlaying?.title ?? url, url, detail, hint, at: new Date().toISOString() };
+      nowPlaying = null;
+    };
+
     // 'exit' fires as soon as yt-dlp quits, before the empty stream makes the player go idle.
     proc.once('exit', (code) => {
-      if (code === 0 || proc.killedByUs) return; // finished normally, or replaced/stopped by us
+      if (code === 0 || proc.killedByUs || handled) return; // finished normally, replaced/stopped by us, or already handled
+      handled = true;
       const detail = proc.lastError() || `yt-dlp exited with code ${code}`;
 
       // YouTube sometimes rejects a freshly issued download link (403). A new extraction gets a
       // new link and usually works, so try once more before giving up.
-      if (received === 0 && /HTTP Error 403/.test(detail) && !options.isRetry) {
-        log.warn(`yt-dlp got 403 for ${url}, retrying once with a fresh link`);
-        play(url, { guildId: channel.guild.id, channelId: channel.id }, { ...options, isRetry: true })
-          .catch((e) => log.error('Retry failed:', e.message));
-        return;
-      }
+      if (received === 0 && /HTTP Error 403/.test(detail) && !options.isRetry) return retryOnce('yt-dlp got 403');
 
       log.error(`yt-dlp could not stream ${url}: ${detail}`);
-      if (received === 0) {
-        lastError = { title: nowPlaying?.title ?? url, url, detail, hint: hintFor(detail), at: new Date().toISOString() };
-        nowPlaying = null;
-      }
+      if (received === 0) giveUp(detail, hintFor(detail));
     });
 
     const resource = createAudioResource(proc.stdout, { inputType: StreamType.WebmOpus });
     resource.playStream.on('error', (e) => {
-      if (e.code !== 'ERR_STREAM_PREMATURE_CLOSE') log.warn('Stream error:', e.message);
+      if (e.code === 'ERR_STREAM_PREMATURE_CLOSE') return;
+      // The data didn't start like a WebM file, so it isn't the audio we asked for (seen
+      // intermittently from YouTube). Log what actually arrived, then retry once.
+      if (/EBML/.test(e.message) && !handled && !proc.killedByUs) {
+        handled = true;
+        const preview = head.toString('latin1').replace(/[^\x20-\x7e]/g, '.');
+        const detail = `YouTube sent data that isn't WebM audio (${received} bytes, starts with ${head.subarray(0, 16).toString('hex')} "${preview.slice(0, 40)}")`;
+        log.error(`${detail} for ${url}. yt-dlp: ${proc.lastError() ?? 'no message'}`);
+        proc.killedByUs = true;
+        try { proc.kill('SIGKILL'); } catch {}
+        if (!options.isRetry) return retryOnce('Not WebM audio');
+        return giveUp(detail, 'YouTube returned something other than audio. Try again in a minute; restarting the bot also updates yt-dlp.');
+      }
+      log.warn('Stream error:', e.message);
     });
 
     connection.subscribe(audioPlayer);
@@ -307,6 +330,11 @@ export async function play(url, target, options = {}) {
   } finally {
     isSwitching = false;
   }
+}
+
+/** True while a song is starting or playing (used to postpone yt-dlp updates). */
+export function isBusy() {
+  return isSwitching || !!currentProcess;
 }
 
 export function stop() {

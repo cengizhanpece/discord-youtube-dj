@@ -16,7 +16,7 @@ import { config } from './config.js';
 import { log } from './log.js';
 import { ytdlp } from './ytdlp.js';
 import { createServer } from './server.js';
-import { startDiscord } from './player.js';
+import { startDiscord, isBusy } from './player.js';
 
 const args = new Set(process.argv.slice(2));
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf-8'));
@@ -67,3 +67,9 @@ server.on('error', (e) => {
 
 await ytdlp.ensure().catch((e) => log.error('yt-dlp setup failed:', e.message));
 await startDiscord();
+
+// YouTube changes often and old yt-dlp versions break. The bot can stay up for weeks (it starts
+// with Windows), so don't rely on restarts alone: check daily, skipping while music is playing.
+setInterval(() => {
+  if (!isBusy()) ytdlp.ensure().catch((e) => log.warn('yt-dlp update failed:', e.message));
+}, 24 * 60 * 60 * 1000).unref();
